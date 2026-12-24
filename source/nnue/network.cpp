@@ -45,6 +45,10 @@
 
 #include "nnue_architecture.h"
 #include "nnue_common.h"
+#if !STOCKFISH
+#include "nnue_l1x.h"
+#include "sfnn_sse.h"  // 🚀 (パッチ)
+#endif
 #if STOCKFISH
 #include "nnue_misc.h"
 #include "nnz_helper.h"
@@ -106,7 +110,7 @@ namespace YaneuraOu::Eval::NNUE {
 #if !STOCKFISH
 	int FV_SCALE = 16; // 水匠5では24がベストらしいのでエンジンオプション"FV_SCALE"で変更可能にした。
 
-#if defined(EVAL_SFNN) && NNUE_SFNN_PROGRESS_BUCKETS != 1
+#if defined(EVAL_SFNN) && defined(NNUE_SFNN_USES_PROGRESS)
 namespace Progress {
 namespace {
 
@@ -359,6 +363,15 @@ Tools::Result read_parameters(std::istream& stream, T& reference, Args... args) 
 #if defined(NNUE_CYF)
     if (header != T::get_hash_value()) return Tools::ResultCode::FileMismatch;
 #endif
+#if defined(EVAL_SFNN) && !defined(NNUE_SFNN2)
+    // _l1neg の有無だけが違う nn.bin は、H1 = 7 や 8 ではファイルの大きさまで同じで最後まで読めてしまうので、エラーにする。
+    if constexpr (std::is_same_v<T, NetworkArchitecture>)
+        if (header == (T::get_hash_value() ^ kSfnnL1NegHashXor))
+        {
+            sync_cout << "info string Error! : nn.bin and this engine differ in _l1neg." << sync_endl;
+            return Tools::ResultCode::FileMismatch;
+        }
+#endif
     if (header != T::get_hash_value())
         sync_cout << "info string Warning : nn.bin hash mismatch." << sync_endl;
     // 層内部はStockfishと同じboolを返し、ファイル読み込み境界で従来のエラー種別へ戻す。
@@ -408,7 +421,7 @@ bool write_parameters(std::ostream& stream, const T& reference) {
 			sync_cout << "info string NNUE feature params read failed: " << result.to_string() << sync_endl;
 			return result;
 		}
-#if defined(EVAL_SFNN) && NNUE_SFNN_PROGRESS_BUCKETS != 1
+#if defined(EVAL_SFNN) && defined(NNUE_SFNN_USES_PROGRESS)
 		const std::string eval_dir = options["EvalDir"];
 #if !defined(__EMSCRIPTEN__)
 		const auto progress_path = CommandLine::get_binary_directory() / path_from_utf8(eval_dir) / "progress.bin";
@@ -1215,11 +1228,18 @@ bool Network::read_parameters(std::istream& stream, std::string& netDescription)
         alignas(CacheLineSize) char buffer[NetworkArchitecture::BufferSize];
 #if defined(EVAL_SFNN)
         const auto bucket = stack_index_for_nnue(pos, network, state);
+#if defined(NNUE_SFNN_L1X)
+        L1x::set_inputs(pos, network, state, buffer);
+#endif
 #if defined(USE_AVX512) && defined(NNUE_HAS_SFNN_ACCUMULATOR_PROPAGATE)
         auto& accumulator = accumulator_of(state);
         network.featureTransformer.ensure_accumulator(pos, refresh, state, refreshTable);
         const auto output = network.network[bucket].propagate_from_accumulator(
             accumulator.accumulation, pos.side_to_move(), buffer);
+#elif defined(NNUE_FC0_TWO_BYTE)
+        // 🚀 (パッチ) AVX2が無いx86 : FTの出力と、fc_0の非ゼロの列挙をまとめて行う。(sfnn_sse.h。結果は下の本家の経路と同じ)
+        const auto output = propagate_sfnn_sse(network.featureTransformer, network.network[bucket], pos, refresh,
+                                               state, refreshTable, buffer);
 #else
         alignas(CacheLineSize) TransformedFeatureType
             transformed_features[FeatureTransformer::BufferSize];

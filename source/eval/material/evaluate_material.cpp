@@ -885,10 +885,42 @@ namespace Eval {
 	// 変数名短くするなどすれば１ツイート(140文字)に収まる。
 	Value compute_eval(const Position& pos) {
 
-		Value score = VALUE_ZERO;
-		for (auto sq : SQ)
-			score += KKPEE[pos.square<KING>(BLACK)][pos.square<KING>(WHITE)][sq]
-				[std::min(int(pos.board_effect[BLACK].effect(sq)),2)][std::min(int(pos.board_effect[WHITE].effect(sq)),2)][pos.piece_on(sq)];
+		// 🚀 [高速化] 従来は
+		//
+		//   for (auto sq : SQ)
+		//     score += KKPEE[先手玉][後手玉][sq][min(先手の利き,2)][min(後手の利き,2)][pos.piece_on(sq)];
+		//
+		// と書いてあったが、これだと81升ぶん、6次元配列の添字計算を毎回行うことになる。
+		// そこで、
+		//   (1) 「利きの数と駒」から決まる添字だけを先に81升ぶん計算する。
+		//       (8bitの単純な演算だけのloopなので、コンパイラがSIMD化できる)
+		//   (2) 玉の位置で決まる部分テーブルの先頭から、その添字で値を拾って合計する。
+		// の2段階に分ける。足し合わせる値は従来とまったく同じなので、評価値は変わらない。
+
+		// 1升あたりの要素数([3][3][PIECE_NB])
+		constexpr int kPerSquare = 3 * 3 * int(PIECE_NB);
+
+		const auto& effect_black = pos.board_effect[BLACK];
+		const auto& effect_white = pos.board_effect[WHITE];
+
+		// (1) 升ごとの添字 = (min(先手の利き,2) * 3 + min(後手の利き,2)) * PIECE_NB + 駒
+		uint16_t index[SQ_NB];
+		for (int i = 0; i < SQ_NB; ++i)
+		{
+			const Square sq = Square(i);
+			const unsigned m1 = std::min<unsigned>(effect_black.effect(sq), 2);
+			const unsigned m2 = std::min<unsigned>(effect_white.effect(sq), 2);
+			index[i] = uint16_t((m1 * 3 + m2) * unsigned(PIECE_NB) + unsigned(pos.piece_on(sq)));
+		}
+
+		// (2) 玉の位置で決まる部分テーブル(81升 × kPerSquare要素)から値を拾う。
+		const int16_t* table = &KKPEE[pos.square<KING>(BLACK)][pos.square<KING>(WHITE)][0][0][0][0];
+
+		int sum = 0;
+		for (int i = 0; i < SQ_NB; ++i)
+			sum += table[i * kPerSquare + index[i]];
+
+		Value score = Value(sum);
 
 		// KKPEE配列はFV_SCALE倍されているのでこれで割ってから駒割を加算する。
 		score = score / FV_SCALE + pos.material_value();

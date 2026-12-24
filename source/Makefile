@@ -67,7 +67,12 @@ YANEURAOU_EDITION = YANEURAOU_ENGINE_NNUE
 #TARGET_CPU = AVX512VNNI
 #TARGET_CPU = AVX512
 #TARGET_CPU = AVXVNNI
-TARGET_CPU = AVX2
+#TARGET_CPU = AVX2
+# 🚀 Sandy Bridge / Ivy Bridge (Core i7-2700K等, AVX対応・AVX2/BMI2非対応) 向け。
+#    SSE4.2のコードをVEX(3オペランド)形式で生成し、Sandy Bridge向けにスケジューリングする。
+#    ※ Sandy Bridgeはmov除去(move elimination)が無いので、3オペランド化の効果が大きい。
+TARGET_CPU = SANDYBRIDGE
+#TARGET_CPU = IVYBRIDGE
 #TARGET_CPU = SSE42
 #TARGET_CPU = SSE41
 #TARGET_CPU = SSSE3
@@ -157,6 +162,38 @@ INCLUDE       = # -I../include
 
 # 再帰makeに渡すフラグ内の空白や引用符を保持する。
 shell_quote = '$(subst ','"'"',$(1))'
+
+# 🚀 従来NNUE(YANEURAOU_ENGINE_NNUE , YANEURAOU_ENGINE_NNUE_～)で、Finny Tablesを使うか。
+#
+#  玉が動いたときには、動かした側のaccumulator(特徴量の和)を全部(38駒ぶん)計算しなおす必要がある。
+#  Finny Tablesは、玉の升ごとに前回計算したaccumulatorを覚えておいて、そこからの差分だけを
+#  計算する仕組みで、計算量とメモリアクセス(L1 cache miss)を減らせる。評価値は1bitも変わらない。
+#  (nnue/nnue_feature_transformer.hに元からあるオプション機能 USE_FINNY_TABLES / USE_FINNY_RESET を有効にするだけ)
+#
+#  特徴量変換器の幅が大きいほど効果が大きい。(halfkp_1024x2-8-32で約3割速くなった)
+#  KP(YANEURAOU_ENGINE_NNUE_KP256 , YANEURAOU_ENGINE_NNUE_kp_～)では効果がほとんど無かったので使わない。
+#  SFNN(YANEURAOU_ENGINE_SFNN1536 , YANEURAOU_ENGINE_SFNN_～)は、下のSFNN_FAST_UPDATEで指定する。
+#
+#  ON  : 使う (default)
+#        EXTRA_CPPFLAGSで同じマクロを指定している場合は、そちらを優先する(ここでは追加しない)。
+#  OFF : 使わない(従来どおり)
+NNUE_FINNY = ON
+
+# 🚀 SFNN(YANEURAOU_ENGINE_SFNN1536 , YANEURAOU_ENGINE_SFNN_～)で、差分計算の高速化オプションを使うか。
+#
+#  SFNNの特徴量(HalfKA_hm2など)では、玉が動くと動かした側のaccumulatorを全部計算しなおす必要がある。
+#  FT(特徴量変換器)の重みは数十～数百MBあるので、この全計算は重みの読み込み(cache miss)が非常に重い。
+#  以下の、元からあるオプション機能を有効にする。どれも評価値は1bitも変わらない。
+#    -DUSE_FINNY_TABLES       : 玉の升ごとに前回のaccumulatorを覚えておき、そこからの差分だけ計算する。
+#    -DUSE_FINNY_RESET        : 通常の差分更新で全計算になる視点もFinny Tablesを使う。
+#    -DUSE_LAZY_EVALUATE=4    : 直前の局面が未計算でも、4手前までの計算済みの局面から差分計算する。
+#                               (HalfKA_hm2とHalfKA2のときだけ有効。それ以外の特徴量では何もしない)
+#  (やねうら王のnnue/architectures/README.mdの計測例・ビルド例でも、SFNNではこれらを指定している。)
+#
+#  ON  : 使う (default)
+#        EXTRA_CPPFLAGSで同じマクロを指定している場合は、そちらを優先する(ここでは追加しない)。
+#  OFF : 使わない(従来どおり)
+SFNN_FAST_UPDATE = ON
 
 # makeするときにCPPFLAGS,LDFLAGSを追加で指定したいときはこれを用いる。
 EXTRA_CPPFLAGS =
@@ -293,18 +330,46 @@ else
 	endif
 endif
 
-# リンク時最適化。
+# リンク時最適化 (LTO)
 # CPPFLAGSとLDFLAGSの両方で-fltoを指定する必要がある。
 # cf. https://gcc.gnu.org/onlinedocs/gcc-6.3.0/gcc/Optimize-Options.html#Optimize-Options
-LTOFLAGS = -flto
+#
+# ClangではFull LTO + LLDのLTO最適化レベルO3を指定する。
+# -fwhole-program-vtables は仮想関数の全プログラム解析・脱仮想化を有効にする。
+# これを有効にするため、実行ファイル全体のシンボル可視性をhiddenにする。
+# コンパイル時フラグとリンク時フラグは分離し、LLD専用オプションが
+# コンパイル時に渡らないようにする。
+ifneq (,$(findstring clang++,$(COMPILER)))
+	LTO_COMPILE_FLAGS = -flto=full -fvisibility=hidden -fwhole-program-vtables
+	LTO_LINK_FLAGS = -flto=full
+	ifneq (,$(findstring APPLE,$(TARGET_CPU)))
+		# macOSのld64にはLLD専用の --lto-O3 を渡さない。
+	else
+		LTO_LINK_FLAGS += -Wl,--lto-O3
+	endif
+else
+	# GCC / Emscriptenは従来のLTO設定を維持する。
+	LTO_COMPILE_FLAGS = -flto
+	LTO_LINK_FLAGS = -flto
+endif
+
+# 互換 : 従来のLTOFLAGSをコマンドラインで指定した場合(例: LTOFLAGS= でLTOを無効化)は、それを使う。
+ifeq ($(origin LTOFLAGS),command line)
+	LTO_COMPILE_FLAGS = $(LTOFLAGS)
+	LTO_LINK_FLAGS = $(LTOFLAGS)
+endif
 
 # wstringを使うためにこのシンボル定義が必要。
 CPPFLAGS  += -DUNICODE
 
 # em++ では strip: -Wl,-s の指定はしない
+# STRIP = OFF とすると、シンボルを残す(perf等でのプロファイリング用)。
+STRIP = ON
 ifeq (,$(findstring em++,$(COMPILER)))
+ifeq ($(STRIP),ON)
 # stripの指示。(実行ファイルのサイズを小さく)
 LDFLAGS += -Wl,-s
+endif
 endif
 
 # mingw64では-D_WIN64,-D_WIN32は環境に応じて自動で設定されるので指定すべきではない。
@@ -483,13 +548,39 @@ SOURCES += \
 endif
 
 ifneq (,$(IS_NNUE_EDITION))
-	ifeq ($(ENGINE_ARCH_UPPER),NNUE)
-	else
+	# 🚀 従来NNUE : Finny Tables (NNUE_FINNYのコメントを参照)
+	ifeq (,$(filter SFNN%,$(NNUE_ARCH_UPPER)))
+		ifeq ($(NNUE_FINNY),ON)
+			ifeq (,$(filter KP%,$(NNUE_ARCH_UPPER)))
+				ifeq (,$(findstring USE_FINNY_TABLES,$(EXTRA_CPPFLAGS)))
+					CPPFLAGS += -DUSE_FINNY_TABLES
+				endif
+				ifeq (,$(findstring USE_FINNY_RESET,$(EXTRA_CPPFLAGS)))
+					CPPFLAGS += -DUSE_FINNY_RESET
+				endif
+			endif
+		endif
+	endif
+
+	ifneq ($(ENGINE_ARCH_UPPER),NNUE)
 		# architecture名に応じて、従来NNUEとSFNNの構成を切り替える。
 		ifneq (,$(filter SFNN%,$(NNUE_ARCH_UPPER)))
 			CPPFLAGS += -DYANEURAOU_ENGINE_SFNN
 			ifneq (,$(filter SFNNV20_HALFKPE9_%,$(NNUE_ARCH_UPPER)))
 				CPPFLAGS += -DLONG_EFFECT_LIBRARY -DUSE_BOARD_EFFECT_PREV
+			endif
+
+			# 🚀 SFNN : Finny Tables , 複数手の差分計算 (SFNN_FAST_UPDATEのコメントを参照)
+			ifeq ($(SFNN_FAST_UPDATE),ON)
+				ifeq (,$(findstring USE_FINNY_TABLES,$(EXTRA_CPPFLAGS)))
+					CPPFLAGS += -DUSE_FINNY_TABLES
+				endif
+				ifeq (,$(findstring USE_FINNY_RESET,$(EXTRA_CPPFLAGS)))
+					CPPFLAGS += -DUSE_FINNY_RESET
+				endif
+				ifeq (,$(findstring USE_LAZY_EVALUATE,$(EXTRA_CPPFLAGS)))
+					CPPFLAGS += -DUSE_LAZY_EVALUATE=4
+				endif
 			endif
 		else
 			CPPFLAGS += -DYANEURAOU_ENGINE_NNUE
@@ -634,6 +725,13 @@ else ifeq ($(TARGET_CPU),AVX512)
 else ifeq ($(TARGET_CPU),AVX2)
 	CPPFLAGS += -DUSE_AVX2 -DUSE_BMI2 -mbmi -mbmi2 -mavx2 -march=corei7-avx
 
+else ifeq ($(TARGET_CPU),SANDYBRIDGE)
+	# AVX(VEX encoding) + POPCNT。AVX2/BMI2命令は生成しない。
+	CPPFLAGS += -DUSE_SSE42 -DUSE_AVX -march=sandybridge -mtune=sandybridge
+
+else ifeq ($(TARGET_CPU),IVYBRIDGE)
+	CPPFLAGS += -DUSE_SSE42 -DUSE_AVX -march=ivybridge -mtune=ivybridge
+
 else ifeq ($(TARGET_CPU),SSE42)
 	CPPFLAGS += -DUSE_SSE42 -msse4.2 -march=corei7
 
@@ -728,7 +826,7 @@ DEPENDS  = $(OBJECTS:.o=.d) $(OBJC_OBJECTS:.o=.d)
 
 # コマンド変更を検出するため、通常ビルドではcleanを強制しない。
 all: $(TARGET)
-.PHONY : all normal tournament prof profgen profuse pgo clean run_python_script FORCE
+.PHONY : all normal tournament prof profgen profuse pgo clean objclean run_python_script FORCE
 
 .DELETE_ON_ERROR:
 
@@ -842,11 +940,11 @@ endif
 
 # 通常使用。
 normal: run_python_script
-	$(MAKE) CPPFLAGS=$(call shell_quote,$(CPPFLAGS) $(LTOFLAGS)) LDFLAGS=$(call shell_quote,$(LDFLAGS) $(LTOFLAGS)) $(TARGET)
+	$(MAKE) CPPFLAGS=$(call shell_quote,$(CPPFLAGS) $(LTO_COMPILE_FLAGS)) LDFLAGS=$(call shell_quote,$(LDFLAGS) $(LTO_LINK_FLAGS)) $(TARGET)
 
 # トーナメント用
 tournament: run_python_script
-	$(MAKE) CPPFLAGS=$(call shell_quote,$(CPPFLAGS) $(LTOFLAGS) -DFOR_TOURNAMENT) LDFLAGS=$(call shell_quote,$(LDFLAGS) $(LTOFLAGS)) $(TARGET)
+	$(MAKE) CPPFLAGS=$(call shell_quote,$(CPPFLAGS) $(LTO_COMPILE_FLAGS) -DFOR_TOURNAMENT) LDFLAGS=$(call shell_quote,$(LDFLAGS) $(LTO_LINK_FLAGS)) $(TARGET)
 
 # gprof用の計測ビルド。
 prof:
@@ -876,6 +974,10 @@ profuse:
 # 計測用ビルド→benchによる訓練→集約→本番ビルドをすべてtournamentで行う。
 pgo:
 	+$(PGO_COMMAND) all
+
+# オブジェクトと実行ファイルだけ消す。(プロファイルは残す)
+objclean:
+	rm -f $(OBJECTS) $(CUDA_OBJECTS) $(OBJC_OBJECTS) $(DEPENDS) $(TARGET)
 
 clean:
 	rm -f $(OBJECTS) $(CUDA_OBJECTS) $(OBJC_OBJECTS) $(DEPENDS) $(TARGET) ${OBJECTS:.o=.gcda} $(CMD_FILES) $(addsuffix .tmp,$(CMD_FILES))

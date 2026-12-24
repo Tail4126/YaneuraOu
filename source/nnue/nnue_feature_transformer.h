@@ -686,6 +686,20 @@ class FeatureTransformer {
 
 #endif // !STOCKFISH
 
+#if defined(EVAL_SFNN) && defined(USE_SSE2) && !defined(USE_AVX2) && !defined(USE_AVX512) && !defined(NNUE_SMALL_SFNN_FT)
+	// 🚀 (パッチ) transform()の出力16バイトぶん。(shift = 7の経路と同じ計算。sfnn_sse.h が使う)
+	static FORCE_INLINE __m128i sse_product(const i16* p) {
+		const vec_t  Zero = vec_zero();
+		const vec_t  One  = vec_set_16(127 * 2);
+		const auto*  in0  = reinterpret_cast<const vec_t*>(p);
+		const auto*  in1  = reinterpret_cast<const vec_t*>(p + HalfDimensions / 2);
+		const auto   mul  = [&](int k) {
+			return vec_mulhi_16(vec_slli_16(vec_max_16(vec_min_16(in0[k], One), Zero), 7), vec_min_16(in1[k], One));
+		};
+		return vec_packus_16(mul(0), mul(1));
+	}
+#endif
+
 	// Convert input features
 	// 入力特徴量を変換する
 #if STOCKFISH

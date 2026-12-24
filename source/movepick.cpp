@@ -10,6 +10,7 @@
 
 #if !STOCKFISH
 #include "evaluate.h"
+#include "movepick_quiets.h"  // 🚀 (パッチ)
 #endif
 
 namespace YaneuraOu {
@@ -401,6 +402,18 @@ ExtMove* MovePicker::generate_and_score() {
     const auto* lph = quiets && ply < LOW_PLY_HISTORY_SIZE ? &(*lowPlyHistory)[ply] : nullptr;
 #endif
 
+#if !STOCKFISH && !defined(QUIET_SCORE_CHECK)
+    // 🚀 (パッチ) quietは、下の本家の式と同じ値を2回のloopに分けて計算する。(movepick_quiets.h)
+    if constexpr (Type == QUIETS || Type == QUIETS_ALL)
+    {
+        ExtMove* const last = score_quiets(ml, threatByLesser);
+#if defined(MOVE_ORDER_LOG)
+        log_quiets(cur, last, threatByLesser);
+#endif
+        return last;
+    }
+#endif
+
     ExtMove* it = cur;
     for (const Move move : ml)
     {
@@ -523,6 +536,10 @@ ExtMove* MovePicker::generate_and_score() {
                 m.value = (*mainHist)[m.raw()] + (*ch0)[pc][to];
         }
     }
+#if !STOCKFISH && defined(QUIET_SCORE_CHECK)
+    if constexpr (Type == QUIETS || Type == QUIETS_ALL)
+        check_quiet_scores(ml, threatByLesser, it);  // 🚀 (パッチ) 上の本家の式と、score_quiets()を比べる。
+#endif
     return it;
 }
 
@@ -624,6 +641,9 @@ dispatch:
             quietをskipする場合はendBadCapturesまでに縮める。
             */
             cur    = endBadMoves;
+#if defined(MOVE_ORDER_LOG)
+            start_quiet_log();
+#endif
 #if STOCKFISH
             endCur = generate_and_score<QUIETS>();
 #else
@@ -634,12 +654,17 @@ dispatch:
 
             // 深さに応じた閾値で部分ソートする。浅い探索では全数ソートを避ける。
             // goodQuietThresholdとは別の閾値であり、良いquietの全数ソートを保証しない。
-            partial_insertion_sort(cur, endCur, -3560 * depth);
+            // 🚀 (パッチ) partial_insertion_sort(cur, endCur, -3560 * depth)と同じ順に、必要になった分だけ取り出す。
+            lazyQuiets.sort(cur, endCur, -3560 * depth);
 
             stage = GOOD_QUIET;
             [[fallthrough]];
 
         case GOOD_QUIET :
+            if (lazyQuiets.active())
+                if (Move move = lazyQuiets.next(cur, endBadMoves, ttMove, goodQuietThreshold,
+                                                [&](Move m) { return pos.legal(m); }))
+                    return move;
             if (Move move = select([&]() {
                     if (cur->value > goodQuietThreshold)
                         return true;
@@ -678,6 +703,7 @@ dispatch:
 
 void MovePicker::skip_quiet_moves() {
     skipQuiets = true;
+    lazyQuiets.clear();  // 🚀 (パッチ)
     if (stage == BAD_MOVES || stage == GOOD_QUIET)
         endCur = endBadMoves = endBadCaptures;  // discards current-stage and bad quiet moves
                                                 // 現段階の残りのquietと、退避した悪いquietを除外する。

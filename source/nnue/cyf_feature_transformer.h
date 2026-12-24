@@ -18,6 +18,7 @@
 #include "nnue_accumulator.h"
 #include "nnue_architecture.h"
 #include "nnue_common.h"
+#include "cyf_sse.h"  // 🚀 (パッチ)
 #include "sfnn2_feature_transform.h"
 #include "simd.h"
 
@@ -132,6 +133,17 @@ class FeatureTransformer {
     }
 #endif
 
+#if defined(CYF_SSE_TILE)
+    // 🚀 (パッチ) transform()の出力16バイトぶん。(cyf_sse.h , sfnn_sse.h)
+    static FORCE_INLINE __m128i sse_product(const i16* p) {
+#if defined(NNUE_SFNN2)
+        return CyfSse::product<HalfDimensions, 9, 255>(p);
+#else
+        return CyfSse::product<HalfDimensions, 7, 127>(p);
+#endif
+    }
+#endif
+
     void ensure_accumulator(const Position& pos, bool refresh, AccumulatorState* st,
                             AccumulatorCaches& cache) const {
 #if defined(NNUE_SFNN2)
@@ -234,7 +246,12 @@ class FeatureTransformer {
                 out[j] = std::clamp<int>(a[j], 0, capValue)
                        * std::clamp<int>(a[j + HalfDimensions / 2], 0, capValue) >> divisorShift;
 #else
-            for (int j = 0; j < HalfDimensions / 2; ++j)
+            int j = 0;
+#if defined(CYF_SSE_TILE)
+            for (; j + 16 <= HalfDimensions / 2; j += 16)  // 🚀 (パッチ) AVX2が無いx86
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(out + j), sse_product(a + j));
+#endif
+            for (; j < HalfDimensions / 2; ++j)
                 out[j] = std::clamp<int>(a[j], 0, capValue)
                        * std::clamp<int>(a[j + HalfDimensions / 2], 0, capValue) >> divisorShift;
 #endif
@@ -357,8 +374,10 @@ class FeatureTransformer {
              + 5 * (hand_count(h, BISHOP) + hand_count(h, ROOK));
     }
 
+    // 🚀 (パッチ) さかのぼる局面数の上限。update()のCyfRowDeltaの大きさを決めるので、名前を付けた。
+    static constexpr int MaxAncestorDistance = 4;
     static const AccumulatorState* computed_ancestor(const AccumulatorState* st) {
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < MaxAncestorDistance; ++i) {
             st = st->previous;
             if (!st || st->computed_accumulation) return st;
         }
@@ -794,6 +813,8 @@ class FeatureTransformer {
         const u64 low = different(0) | (u64(different(32) & 0x7fffffff) << 32);
         const Bitboard dirty(low, different(49) >> 14);
 #endif
+#elif defined(CYF_SSE_TILE)
+        const Bitboard dirty = CyfSse::changed_squares(pos.piece_array().data(), e.board.data());  // 🚀 (パッチ)
 #else
         Bitboard dirty = e.occupied ^ pos.pieces();
         auto common = e.occupied & pos.pieces();
@@ -879,28 +900,24 @@ class FeatureTransformer {
                 entry[c] = select_entry(pos, (*kings)[c][pos.square<KING>(c)], dirty, hit);
             if (reuse[c]) {
                 initial[c] = base->accumulation[c][0];
-                // 直前に移動した駒を同じ升で取り返すとき、中間局面の駒配置は
-                // 加算と減算が相殺する。手駒・成り・Threatの差分は別に反映する。
-                bool skipTo = false;
+                // 🚀 (パッチ) 途中で足して後で引く行は、重みを読む前に打ち消す。(cyf_sse.h。
+                //     本家が一部の構成で行う「取り返しの相殺」を含む)
+                CyfRowDelta<MaxAncestorDistance> rows;
                 for (auto frame = static_cast<const AccumulatorState*>(st); frame != base; frame = frame->previous) {
                     const auto& d = frame->dirtyPiece;
                     if (!d.count()) continue;
                     const auto& x = ctx[c];
                     const auto mover = color_of(d.pc);
-                    record(removes[c], d.from == SQ_NONE ? x.hand(mover, raw_type_of(d.pc), d.handSlot)
-                                                       : x.board(d.pc, d.from));
-                    if (!skipTo) record(adds[c], x.board(d.after, d.to));
-                    skipTo = false;
+                    rows.remove(d.from == SQ_NONE ? x.hand(mover, raw_type_of(d.pc), d.handSlot)
+                                                  : x.board(d.pc, d.from));
+                    rows.add(x.board(d.after, d.to));
                     if (d.captured) {
-#if defined(USE_AVX512)
-                        // 1536/512のAVX2では分岐の追加でNPSが低下した。
-                        if constexpr (CanPackThreat)
-                            skipTo = frame->previous != base && frame->previous->dirtyPiece.to == d.to;
-#endif
-                        if (!skipTo) record(removes[c], x.board(d.captured, d.to));
-                        record(adds[c], x.hand(mover, raw_type_of(d.captured), d.handSlot));
+                        rows.remove(x.board(d.captured, d.to));
+                        rows.add(x.hand(mover, raw_type_of(d.captured), d.handSlot));
                     }
                 }
+                rows.flush([&](unsigned row) { record(removes[c], row); },
+                           [&](unsigned row) { record(adds[c], row); });
             } else if (hit) {
                 exact[c] = !dirty && entry[c]->hands[BLACK] == pos.hand_of(BLACK)
                                    && entry[c]->hands[WHITE] == pos.hand_of(WHITE);

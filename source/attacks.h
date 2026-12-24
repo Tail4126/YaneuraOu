@@ -202,6 +202,30 @@ struct DualMagic {
         Bitboard result;
         result.m = _mm_or_si128(_mm256_castsi256_si128(rays), _mm256_extracti128_si256(rays, 1));
         return result;
+#elif defined(USE_SSE41)
+        // 🚀 [高速化] AVX2非対応CPU(SSE4.1～AVX。Sandy Bridge/Ivy Bridge等)向け。
+        //     下の汎用経路は64bitずつ汎用レジスタに取り出して計算するので、XMMとの間の転送が多い。
+        //     ここでは、上のAVX2版の256bit演算を128bit×2で行い、XMMレジスタだけで計算する。
+        //     (計算内容はAVX2版・汎用経路と完全に同じ)
+        //  📝 旧版のbitboard.cppに当てていたパッチ(Bitboard256を使うQugiy版の角の利きのSSE4.1化)を、
+        //     方向別マスクを用いる現在の実装向けに書き直したもの。
+        const auto& masks = DualMagics.bishop[square];
+        const __m128i* ray = reinterpret_cast<const __m128i*>(&masks.ray[0]);
+        const __m128i reverse = _mm_set_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+        const __m128i o  = occupied.m;
+        const __m128i ro = _mm_shuffle_epi8(o, reverse);
+        const auto prefix = [](__m128i x, __m128i mask) {
+            x = _mm_and_si128(x, mask);
+            // 下位64bitは常に有効、上位64bitは下位64bitが0のときだけ有効。
+            const __m128i active  = _mm_cmpeq_epi64(_mm_slli_si128(x, 8), _mm_setzero_si128());
+            const __m128i changed = _mm_xor_si128(x, _mm_add_epi64(x, _mm_set1_epi64x(-1)));
+            return _mm_and_si128(_mm_and_si128(changed, mask), active);
+        };
+        const __m128i forward  = _mm_or_si128(prefix(o, _mm_load_si128(ray + 0)), prefix(o, _mm_load_si128(ray + 1)));
+        const __m128i backward = _mm_or_si128(prefix(ro, _mm_load_si128(ray + 2)), prefix(ro, _mm_load_si128(ray + 3)));
+        Bitboard result;
+        result.m = _mm_or_si128(forward, _mm_shuffle_epi8(backward, reverse));
+        return result;
 #else
         // Use the same directional masks without requiring SIMD instructions.
         // SIMD命令を必要としない経路でも、同じ方向別マスクを使う。
