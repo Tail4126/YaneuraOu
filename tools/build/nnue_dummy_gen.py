@@ -14,6 +14,7 @@ from nnue_arch_common import (
     U32_MASK,
     SfnnBucketError,
     parse_sfnn_buckets,
+    parse_sfnn_l1x,
     sfnn_hidden1_output_dims,
     strip_nnue_arch_prefixes,
 )
@@ -134,10 +135,15 @@ def write_affine_explicit(stream, input_dims: int, output_dims: int, rng: random
     write_int8_values(stream, output_dims * ceil_to_multiple(input_dims, 32), rng, mode)
 
 
-def write_sfnn_network(stream, transformed_dims: int, hidden1: int, hidden2: int, rng: random.Random, mode: str) -> None:
-    write_u32(stream, SFNN_NETWORK_HASH)
+def write_sfnn_network(stream, transformed_dims: int, hidden1: int, hidden2: int, rng: random.Random, mode: str, l1x) -> None:
+    write_u32(stream, SFNN_NETWORK_HASH ^ l1x.hash_xor())
     write_affine_explicit(stream, transformed_dims, sfnn_hidden1_output_dims(hidden1), rng, mode)
-    write_affine_explicit(stream, hidden1 * 2, hidden2, rng, mode)
+    # fc_0 に足す入力の重み。付いているものごとに magic , 入力数 , int8[入力数][fc_0 の出力数]。
+    for block in l1x.blocks():
+        write_u32(stream, block.magic)
+        write_u32(stream, block.dims)
+        write_int8_values(stream, block.dims * sfnn_hidden1_output_dims(hidden1), rng, mode)
+    write_affine_explicit(stream, hidden1 * (3 if l1x.l1neg else 2), hidden2, rng, mode)
     write_affine_explicit(stream, hidden2, 1, rng, mode)
 
 def write_progress_parameters(stream, rng: random.Random, mode: str) -> None:
@@ -202,7 +208,12 @@ def parse_arch(arch: str):
         layer_stack_start = 5
         if len(parts) > 5 and parts[5].startswith("C"):
             layer_stack_start = 7
-        layer_stack_spec = "_".join(parts[layer_stack_start:]) if len(parts) > layer_stack_start else ""
+        try:
+            layer_stack_tokens, l1x = parse_sfnn_l1x(
+                parts[layer_stack_start:], sfnn2=sfnn2, common_shard=layer_stack_start == 7)
+        except ValueError as error:
+            raise ValueError(f"{error}: {arch}") from None
+        layer_stack_spec = "_".join(layer_stack_tokens)
         layer_stack_count, hand_buckets, king_buckets, progress_buckets = parse_sfnn_layer_stack_spec(layer_stack_spec)
         return {
             "arch": arch,
@@ -217,7 +228,8 @@ def parse_arch(arch: str):
             "hand_buckets": hand_buckets,
             "king_buckets": king_buckets,
             "progress_buckets": progress_buckets,
-            "network_name": "SFNN-1536" if parts[1].lower() == "halfkahm2" and parts[2:5] == ["1536", "15", "32"] and layer_stack_count == 9 else arch,
+            "l1x": l1x,
+            "network_name": "SFNN-1536" if parts[1].lower() == "halfkahm2" and parts[2:5] == ["1536", "15", "32"] and layer_stack_count == 9 and not l1x.l1neg else arch,
         }
 
     first_layer = parts[1].lower().split("x")
@@ -287,9 +299,13 @@ def main() -> None:
                 dims = 216720 * ("THREATFULL" in spec["cyf"]) + 1296 * ("EK" in spec["cyf"])
                 write_int8_values(stream, dims * width, rng, args.dummy_mode)
             else:
+                for block in spec["l1x"].blocks():
+                    architecture_string += f";{block.key}={block.value}"
+                if spec["l1x"].l1neg:
+                    architecture_string += ";L1Neg=1"
                 write_header(stream, SFNN_HASH_VALUE, architecture_string)
                 write_feature_transformer(stream, feature_dims, spec["transformed_dims"], feature_hash, rng, args.dummy_mode, sfnn=True)
-            if spec["progress_buckets"] != 1:
+            if spec["progress_buckets"] != 1 or "L1PROGRESS" in spec["l1x"].groups:
                 progress_path = os.path.join(dir_name, "progress.bin")
                 with open(progress_path, "wb") as progress_stream:
                     write_progress_parameters(progress_stream, rng, args.dummy_mode)
@@ -306,7 +322,7 @@ def main() -> None:
                     write_i32_zeros(stream, 1)
                     write_int8_values(stream, 2 * (h1 + h2), rng, args.dummy_mode)
                 else:
-                    write_sfnn_network(stream, spec["transformed_dims"], spec["hidden1"], spec["hidden2"], rng, args.dummy_mode)
+                    write_sfnn_network(stream, spec["transformed_dims"], spec["hidden1"], spec["hidden2"], rng, args.dummy_mode, spec["l1x"])
         else:
             ft_hash = feature_transformer_hash(feature_hash, spec["transformed_dims"] * 2, sfnn=False)
             net_hash = normal_network_hash(spec["transformed_dims"], spec["first_layer_multiplier"], spec["hidden1"], spec["hidden2"])

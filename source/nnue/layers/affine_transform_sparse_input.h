@@ -32,6 +32,7 @@
 #include "../nnz_helper.h"
 #if !STOCKFISH
 #include "affine_transform.h"
+#include "sparse_input_sse.h"  // 🚀 (パッチ) AVX2が無いx86用
 #endif
 
 /*
@@ -134,6 +135,23 @@ class AffineTransformSparseInput {
 
     using OutputBuffer = OutputType[PaddedOutputDimensions];
 
+#if defined(NNUE_FC0_TWO_BYTE)
+    // 🚀 AVX2が無いx86では、出力が16個以上なら2バイトchunk方式、8個以下なら4バイトchunkのままi16で足す方式を使う。
+    //     (sparse_input_sse.h。出力は1bitも変わらない)
+    static constexpr bool kTwoByteInput =
+      OutputDimensions % 8 == 0 && OutputDimensions >= 16 && InputDimensions % 32 == 0;
+    static constexpr bool kFourByteInput =
+      !kTwoByteInput && OutputDimensions % 4 == 0 && OutputDimensions <= 8 && InputDimensions % 32 == 0;
+
+    // FTのtransform_two_byte() / transform_four_byte()の出力から順伝播する。(network.cpp)
+    void propagate_two_byte(const u32* expanded, const u16* nnz, IndexType count, OutputType* output) const {
+        sparse_.accumulate(expanded, nnz, count, biases, output);
+    }
+    void propagate_four_byte(const InputType* input, const u16* nnz, IndexType count, OutputType* output) const {
+        sparse_.accumulate(input, nnz, count, weights, biases, output);
+    }
+#endif
+
     // Hash value embedded in the evaluation file
     // 評価関数ファイルに埋め込むハッシュ値
     static constexpr u32 get_hash_value(u32 prevHash) {
@@ -178,6 +196,10 @@ class AffineTransformSparseInput {
 #else
         for (usize i = 0; i < OutputDimensions * PaddedInputDimensions; ++i)
             weights[get_weight_index(IndexType(i))] = read_little_endian<WeightType>(stream);
+#endif
+#if defined(NNUE_FC0_TWO_BYTE)
+        if constexpr (kTwoByteInput || kFourByteInput)
+            sparse_.init([&](IndexType o, IndexType i) { return weights[get_weight_index(o * PaddedInputDimensions + i)]; });
 #endif
         return !stream.fail();
     }
@@ -903,6 +925,13 @@ class AffineTransformSparseInput {
 #endif
 
 #if defined(USE_SSSE3)
+#if defined(NNUE_FC0_TWO_BYTE)
+        if constexpr (kTwoByteInput)
+            sparse_.propagate(input, biases, output);
+        else if constexpr (kFourByteInput)
+            sparse_.propagate(input, weights, biases, output);
+        else
+#endif
         if constexpr (OutputDimensions % 4 == 0)
         {
             sparse_affine_transform_ssse3<InputDimensions, OutputDimensions, ChunkSize>(
@@ -1004,6 +1033,11 @@ class AffineTransformSparseInput {
 
         alignas(CacheLineSize) BiasType biases[OutputDimensions];
         alignas(CacheLineSize) WeightType weights[OutputDimensions * PaddedInputDimensions];
+
+#if defined(NNUE_FC0_TWO_BYTE)
+        std::conditional_t<kTwoByteInput, TwoByteSparse<InputDimensions, OutputDimensions>,
+          std::conditional_t<kFourByteInput, FourByteSparse<InputDimensions, OutputDimensions>, NoSparse>> sparse_;
+#endif
 };
 
 #else // defined(EVAL_SFNN)
@@ -1080,6 +1114,10 @@ class AffineTransformSparseInput {
 		read_little_endian(stream, biases, OutputDimensions);
 		for (usize i = 0; i < OutputDimensions * PaddedInputDimensions; ++i)
 			weights[get_weight_index(IndexType(i))] = read_little_endian<WeightType>(stream);
+#if defined(NNUE_FC0_TWO_BYTE)
+		if constexpr (kTwoByteInput)
+			sparse_.init([&](IndexType o, IndexType i) { return weights[get_weight_index(o * PaddedInputDimensions + i)]; });
+#endif
 		return !stream.fail();
 	}
 
@@ -1182,6 +1220,15 @@ class AffineTransformSparseInput {
 #endif
 
 #if defined(USE_SSSE3)
+#if defined(NNUE_FC0_TWO_BYTE)
+        // 🚀 AVX2が無いx86用の2バイトchunk方式。(sparse_input_sse.h。Gが1なら得をしないので、下の本家の処理を使う)
+        if constexpr (kTwoByteInput)
+            if (sparse_.group_size() >= 2)
+            {
+                sparse_.propagate(input, biases, output);
+                return output;
+            }
+#endif
         if constexpr (OutputDimensions % 4 == 0)
         {
             sparse_affine_transform_ssse3<InputDimensions, OutputDimensions, ChunkSize>(
@@ -1252,6 +1299,11 @@ class AffineTransformSparseInput {
 	// パラメータ
 	alignas(CacheLineSize) BiasType biases[OutputDimensions];
 	alignas(CacheLineSize) WeightType weights[OutputDimensions * PaddedInputDimensions];
+
+#if defined(NNUE_FC0_TWO_BYTE)
+	static constexpr bool kTwoByteInput = OutputDimensions % 8 == 0 && InputDimensions % 32 == 0;
+	std::conditional_t<kTwoByteInput, TwoByteSparse<InputDimensions, OutputDimensions>, NoSparse> sparse_;
+#endif
 };
 #endif // !STOCKFISH
 #endif // defined(EVAL_SFNN)

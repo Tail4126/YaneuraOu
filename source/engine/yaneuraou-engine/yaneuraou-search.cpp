@@ -36,6 +36,7 @@
 #include "../../misc.h"
 #include "../../movegen.h"
 #include "../../movepick.h"
+#include "../../lmr_log.h"
 #include "../../nnue/network.h"
 #include "../../nnue/nnue_accumulator.h"
 #include "../../position.h"
@@ -62,7 +63,9 @@
 #include <fstream>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <vector>
+#include "tree_leaf_sampler.h"
 #endif // defined(ENABLE_SEARCH_TREE_SAMPLING)
 #include "../../mate/mate.h"
 #if defined(USE_ROOT_DFPN)
@@ -629,10 +632,26 @@ void Search::Worker::pre_start_searching() {
 }
 #endif
 
+#if defined(USE_TREE_LEAF_SAMPLER)
+// 🌈 [パッチ] 下の start_searching() が、集めた局面を bestmove の前に書き出す版だという目印 (yaneuraou-engine.cpp が使う)。
+bool search_tree_sample_writes_before_bestmove() { return true; }
+#endif
+
 void Search::Worker::start_searching() {
 
 #if defined(ENABLE_SEARCH_TREE_SAMPLING) && !STOCKFISH
-    SearchTreeSampleScope sampleScope(options, threadIdx, is_mainthread());
+    // 🌈 [パッチ] SearchTreeSampleMode=DepthLeaf なら TreeLeaf::Sampler (tree_leaf_sampler.h)、Random なら本家の収集を使う。
+    std::optional<SearchTreeSampleScope> sampleScope;
+#if defined(USE_TREE_LEAF_SAMPLER)
+    std::optional<TreeLeaf::Sampler> leafSampler;
+    if (TreeLeaf::enabled(options))
+    {
+        if (is_mainthread())
+            leafSampler.emplace(options, rootPos, limits.depth);
+    }
+    else
+#endif
+        sampleScope.emplace(options, threadIdx, is_mainthread());
 #endif // defined(ENABLE_SEARCH_TREE_SAMPLING) && !STOCKFISH
 
     accumulatorStack.reset();
@@ -1158,6 +1177,14 @@ SKIP_SEARCH:
 
 #endif
 
+#if defined(ENABLE_SEARCH_TREE_SAMPLING) && !STOCKFISH
+    // 🌈 [パッチ] 集めた局面は、bestmove を出す前に書き出す。
+#if defined(USE_TREE_LEAF_SAMPLER)
+    if (leafSampler)
+        leafSampler->finish(!search_skipped || resign_by_value ? bestThread->rootMoves[0].pv[0] : Move::none());
+#endif
+    sampleScope.reset();
+#endif
     main_manager()->updates.onBestmove(bestmove, ponder);
 }
 
@@ -2052,6 +2079,16 @@ void Search::Worker::do_move(
     ss.captureToAttacked = capture && bool(pos.threats_by(ALL_PIECES) & to);
 #endif
 
+#if defined(EVAL_NNUE) && !defined(USE_LAZY_EVALUATE) && !defined(USE_BOARD_EFFECT_PREV)
+    // 🚀 (パッチ) [高速化] 子局面に進む前に、この局面のaccumulatorを(可能なら)差分計算で確定させておく。
+    //  王手の局面や、qsearchで置換表にhitした局面ではevaluate()が呼ばれず、accumulatorが未計算のまま子局面に進むので、
+    //  子局面では全計算になっていた (計測ではNNUE評価の約3～4割)。ここで1手分を済ませれば、兄弟局面はすべて差分計算で済む。
+    //  計算済みなら何もせず、直前局面が未計算でも何もしない (全計算はしない)。値は同じなので、探索結果は変わらない。
+    //  ⚠ halfKPE9等 (USE_BOARD_EFFECT_PREV) は、直前局面の利きをdo_move()でしか更新しないので対象外。
+    //  📝 SFNNは、USE_LAZY_EVALUATEとFinny Tablesで同じ問題に対処しているので対象外 (計測したが速度差は誤差の範囲)。
+    Eval::evaluate_with_no_return(network[numaAccessToken], pos, accumulatorStack, refreshTable);
+#endif
+
     // RelaxedAtomic increments use a relaxed load/store pair, avoiding locking instructions.
     // RelaxedAtomicの加算はrelaxedなload/storeで行い、ロック命令を避ける。
     ++nodes;
@@ -2226,7 +2263,14 @@ SYSV_ABI Value Search::Worker::search(
     // Dive into quiescence search when the depth reaches zero
     // 残り探索深さが1手未満であるなら現在の局面のまま静止探索を呼び出す
     if (depth <= 0)
+    {
+#if defined(USE_TREE_LEAF_SAMPLER)
+        // 🌈 [パッチ] DepthLeaf: この局面は qsearch() の静的評価値を求めたところで候補にする。
+        if (ss->ply == TreeLeaf::leafPly)
+            TreeLeaf::qsearchKey = pos.key();
+#endif
         return qsearch<PvNode ? PV : NonPV>(pos, ss, alpha, beta);
+    }
 
     // Limit the depth if extensions made it too large
     // 拡張によって深さが大きくなりすぎた場合、深さを制限します
@@ -2835,6 +2879,13 @@ SYSV_ABI Value Search::Worker::search(
 		// どうせ毎node評価関数を呼び出すので、evalの値にそんなに価値はないのだが、mate_1ply()を
         // 実行したという証にはなるので意味がある。
     }
+
+#if defined(USE_TREE_LEAF_SAMPLER)
+    // 🌈 [パッチ] DepthLeaf: 最後の反復で root から N 手目に来た局面を候補にする。
+    //     探索が求めた静的評価値をそのまま使うので、評価関数を余分に呼ばない (探索の結果も変わらない)。
+    if (TreeLeaf::is_leaf(ss->ply, rootDepth) && !ss->inCheck && !excludedMove)
+        TreeLeaf::active->add(pos, unadjustedStaticEval, (ss - ss->ply)->currentMove);
+#endif
 
 	// -----------------------
     //   evalベースの枝刈り
@@ -3765,6 +3816,12 @@ moves_loop:  // When in check, search starts here
         // Step 18. 遅い指し手の削減量／延長量を計算し、適用する（LMR）
         // -----------------------
 
+#if defined(LMR_LOG)
+        // 🌈 (パッチ) LMRの判断のログ (lmr_log.h)。抽選で選ばれた判断だけを、Step 20 のあとで書き出す。
+        LmrLog::Recorder lmrLog;
+        const int        lmrRStart = r;
+#endif
+
         if (PvNode || depth > 1)
         {
             // Decrease reduction for PvNodes (*Scaler)
@@ -3883,8 +3940,57 @@ moves_loop:  // When in check, search starts here
               std::max(1, newDepth + std::min(-r / 1024, ss->ply < 2 * rootDepth ? 2 : 0)) + PvNode;
 
             ss->reduction = newDepth - d;
+#if defined(LMR_LOG)
+            if (lmrLog.start(depth, newDepth, u64(nodes)))
+            {
+                using namespace LmrLog;
+                Rec&        rec  = lmrLog.rec;
+                const Piece capP = pos.captured_piece();
+                rec.move      = move.to_u32();
+                rec.flags = (PvNode ? F_PV : 0u) | (cutNode ? F_CUT : 0u) | (allNode ? F_ALL : 0u)
+                             | (ss->ttPv ? F_TTPV : 0u) | (improving ? F_IMPROVING : 0u)
+                             | (ttData.move ? F_TTMOVE : 0u) | (move == ttData.move ? F_IS_TTMOVE : 0u)
+                             | (ttCapture ? F_TTCAPTURE : 0u)
+                             | (is_valid(ttData.value) && ttData.value > alpha ? F_TTV_GT_A : 0u)
+                             | (ttData.depth >= depth ? F_TTD_GE_D : 0u) | (capture ? F_CAPTURE : 0u)
+                             | (givesCheck ? F_CHECK : 0u) | (seekMate ? F_SEEKMATE : 0u)
+                             | (excludedMove ? F_EXCLUDED : 0u) | (move.is_drop() ? F_DROP : 0u)
+                             | (move.is_promote() ? F_PROMOTE : 0u)
+                             | ((ss + 1)->cutoffCnt > 1 ? F_CHILD_CUT1 : 0u)
+                             | ((ss + 1)->cutoffCnt > 2 ? F_CHILD_CUT2 : 0u);
+                rec.depth       = clamp16(depth);
+                rec.newDepth    = clamp16(newDepth);
+                rec.extension   = clamp16(extension);
+                rec.d           = clamp16(d);
+                rec.ply         = clamp16(ss->ply);
+                rec.rootDepth   = clamp16(rootDepth);
+                rec.moveCount   = clamp16(moveCount);
+                rec.movedPt     = uint8_t(move.is_drop() ? move.move_dropped_piece() : type_of(movedPiece));
+                rec.capturedPt  = uint8_t(capture ? type_of(capP) : 0);
+                rec.rReduction  = reduction(improving, depth, moveCount);
+                rec.rStart      = lmrRStart;
+                rec.rFinal      = r;
+                rec.statScore   = ss->statScore;
+                if (capture)
+                    rec.captHist = captureHistory[movedPiece][move.to_sq()][ss->captureToAttacked][type_of(capP)];
+                else
+                {
+                    rec.mainHist  = mainHistory[us][move.raw()];
+                    rec.contHist0 = (*contHist[0])[movedPiece][move.to_sq()];
+                    rec.contHist1 = (*contHist[1])[movedPiece][move.to_sq()];
+                }
+                rec.correction  = correctionValue;
+                rec.eval        = clamp16(eval);
+                rec.alpha       = clamp16(alpha);
+                rec.beta        = clamp16(beta);
+                rec.childCutoff = clamp16((ss + 1)->cutoffCnt);
+            }
+#endif
             value         = -search<NonPV>(pos, ss + 1, -(alpha + 1), -alpha, d, true);
             ss->reduction = 0;
+#if defined(LMR_LOG)
+            lmrLog.reduced(value, alpha, d, u64(nodes));
+#endif
 
             // Do a full-depth search when reduced LMR search fails high
             // (*Scaler) Shallower searches here don't scale well
@@ -3909,12 +4015,22 @@ moves_loop:  // When in check, search starts here
 
                 if (newDepth > d)
                     value = -search<NonPV>(pos, ss + 1, -(alpha + 1), -alpha, newDepth, !cutNode);
+#if defined(LMR_LOG)
+                if (newDepth > d)
+                    lmrLog.researched(value, alpha, newDepth);
+#endif
 
                 // Post LMR continuation history updates
                 // LMR後のcontinuation historyの更新
 
                 update_continuation_histories(ss, movedPiece, move.to_sq(), 1305);
             }
+#if defined(LMR_LOG)
+            // ORACLE: 削らずに探索したら fail high したかを調べる。この値は探索には使わない (value は変えない)。
+            lmrLog.oracle(alpha, threads.stop,
+                          [&](Depth fullDepth) { return -search<NonPV>(pos, ss + 1, -(alpha + 1), -alpha, fullDepth, !cutNode); },
+                          [&] { return u64(nodes); });
+#endif
         }
 
 		// -----------------------
@@ -3969,6 +4085,10 @@ moves_loop:  // When in check, search starts here
 			// 📝 full depthで探索するときはcutNodeにしてはいけない。
             value = -search<PV>(pos, ss + 1, -beta, -alpha, newDepth, false);
         }
+
+#if defined(LMR_LOG)
+        lmrLog.finish(value, alpha, threads.stop);
+#endif
 
 		// -----------------------
         // Step 21. Undo move
@@ -4231,6 +4351,13 @@ moves_loop:  // When in check, search starts here
 	else if (bestMove)
     {
         // bestMoveがquietか捕獲手かに応じて、探索した手の履歴を更新する。
+
+#if defined(MOVE_ORDER_LOG)
+        // 📝 指し手オーダリング学習用ログ。
+        //     singular extensionの検証探索(excludedMoveあり)とroot nodeは除外。
+        if (!excludedMove && !rootNode)
+            mp.log_result(bestMove, bestValue >= beta, PvNode, moveCount);
+#endif
 
         update_all_stats(pos, ss, *this, bestMove, prevSq, quietsSearched, capturesSearched,
                          depth + (!ss->inCheck && ss->staticEval <= bestValue), ttData.move);
@@ -4757,6 +4884,13 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
 				to_corrected_static_eval(unadjustedStaticEval, correctionValue);
 
         }
+
+#if defined(USE_TREE_LEAF_SAMPLER)
+        // 🌈 [パッチ] DepthLeaf: search() で残り深さが尽きて来た N 手目の局面を候補にする。
+        //     (qsearch() の中の駒の取り合いで N 手目に来た局面は候補にしない)
+        if (TreeLeaf::is_leaf(ss->ply, rootDepth) && pos.key() == TreeLeaf::qsearchKey)
+            TreeLeaf::active->add(pos, unadjustedStaticEval, (ss - ss->ply)->currentMove);
+#endif
 
         // Stand pat. Return immediately if static value is at least beta
         // Stand pat。静的評価値が少なくともベータ値に達している場合は直ちに返します

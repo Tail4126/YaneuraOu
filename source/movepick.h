@@ -4,6 +4,10 @@
 #include "history.h"
 #include "misc.h"
 #include "movegen.h"
+#include "movepick_lazy.h"  // 🚀 (パッチ)
+#include "movepick_log.h"   // 🌈 (パッチ)
+
+#include <memory>
 #include "types.h"
 
 namespace YaneuraOu {
@@ -61,6 +65,11 @@ class MovePicker {
     // TT手と王手回避手は省略しない。
     void skip_quiet_moves();
 
+#if defined(MOVE_ORDER_LOG)
+    // 🌈 (パッチ) 学習用ログ : このノードの探索結果を記録する。search()の末尾で呼び出す。(movepick_quiets.h)
+    void log_result(Move best, bool cutoff, bool pv, int moveCount);
+#endif
+
    private:
     template<typename Pred>
     Move select(Pred);
@@ -105,6 +114,20 @@ class MovePicker {
 
     // next_move()で、quietな指し手をskipするかのフラグ
     bool                         skipQuiets = false;
+
+    // 🚀 (パッチ) quietの採点 (movepick_quiets.h) と、必要になった分だけの並べ替え (movepick_lazy.h)
+    template <typename Moves>
+    ExtMove* score_quiets(const Moves& ml, const Bitboard* threatByLesser);
+    template <typename Moves>
+    void check_quiet_scores(const Moves& ml, const Bitboard* threatByLesser, const ExtMove* end);
+    LazyQuiets lazyQuiets;
+
+#if defined(MOVE_ORDER_LOG)
+    // 🌈 (パッチ) 学習用ログ (movepick_quiets.h)。logBufは、記録するノードでだけ確保する。
+    void start_quiet_log();
+    void log_quiets(ExtMove* first, ExtMove* last, const Bitboard* threatByLesser);
+    std::unique_ptr<MoveOrderLog::NodeBuf> logBuf;
+#endif
 
     // 指し手生成バッファ
     // 最大合法手の数 = 593

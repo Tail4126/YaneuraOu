@@ -211,3 +211,104 @@ def cyf_arch_parts(parts, *, allow_any_width=False):
     if not allow_any_width and int(parts[i]) % 64:
         raise ValueError("CYF FT width must be a multiple of 64")
     return options, ["SFNN", parts[feature_index], *parts[i:]]
+
+
+# ----------------------------------------------------------------------------
+# SFNN の _l1decl などの fc_0 に足す入力 (l1x) と、_l1neg。(パッチ YaneuraOu-masterX-l1x で追加)
+# 値は source/nnue/architectures/sfnn_l1x.h と同じにすること。
+# ----------------------------------------------------------------------------
+
+class SfnnL1xGroup(NamedTuple):
+    token: str       # アーキテクチャ名 (大文字)。L1PROGRESS は後ろに N が付く
+    spec_bit: int    # kL1xSpec の bit
+    magic: int
+    dims: int        # 入力数。L1PROGRESS は N - 1 個なので 0 としておく
+    hash_xor: int    # network hash に xor する値。L1PROGRESS はさらに N を xor する
+    key: str         # nn.bin のアーキテクチャ文字列での名前
+
+
+# fc_0 の入力と nn.bin のブロックは、この順に並べる。
+SFNN_L1X_GROUPS = (
+    SfnnL1xGroup("L1DECL", 0, 0x4344314C, 32, 0x1DEC1A12, "L1Decl"),          # "L1DC"
+    SfnnL1xGroup("L1KINGPOS", 1, 0x504B314C, 24, 0x2B9F0C47, "L1KingPos"),    # "L1KP"
+    SfnnL1xGroup("L1HAND", 2, 0x4448314C, 76, 0x4A3D5E61, "L1Hand"),          # "L1HD"
+    SfnnL1xGroup("L1PROGRESS", 3, 0x4750314C, 0, 0x6B1F2C00, "L1Progress"),   # "L1PG"
+    SfnnL1xGroup("L1PAWNFILE", 4, 0x4650314C, 18, 0x3C5A7E19, "L1PawnFile"),  # "L1PF"
+    SfnnL1xGroup("L1PAWNRANK", 5, 0x5250314C, 144, 0x5D2B91E3, "L1PawnRank"), # "L1PR"
+)
+SFNN_L1NEG_SPEC_BIT = 16
+SFNN_L1NEG_HASH_XOR = 0x7E6A1D35
+
+
+class SfnnL1xBlock(NamedTuple):
+    magic: int
+    dims: int
+    hash_xor: int
+    key: str
+    value: int       # アーキテクチャ文字列に書く値 (入力数。L1PROGRESS は N)
+
+
+class SfnnL1xSpec(NamedTuple):
+    groups: dict     # {"L1DECL": 1, "L1PROGRESS": N, ...} (付いているものだけ)
+    l1neg: bool
+
+    def blocks(self):
+        """付いているものを、並びの順に SfnnL1xBlock で返す。"""
+        out = []
+        for g in SFNN_L1X_GROUPS:
+            if g.token == "L1PROGRESS" and g.token in self.groups:
+                n = self.groups[g.token]
+                out.append(SfnnL1xBlock(g.magic, n - 1, g.hash_xor ^ n, g.key, n))
+            elif g.token in self.groups:
+                out.append(SfnnL1xBlock(g.magic, g.dims, g.hash_xor, g.key, g.dims))
+        return out
+
+    def hash_xor(self) -> int:
+        value = SFNN_L1NEG_HASH_XOR if self.l1neg else 0
+        for block in self.blocks():
+            value ^= block.hash_xor
+        return value
+
+    def cpp_spec(self) -> int:
+        """sfnn_l1x.h の L1xSpec。"""
+        value = (1 << SFNN_L1NEG_SPEC_BIT) if self.l1neg else 0
+        for g in SFNN_L1X_GROUPS:
+            if g.token in self.groups:
+                value |= 1 << g.spec_bit
+        return value | self.groups.get("L1PROGRESS", 0) << 8
+
+
+def parse_sfnn_l1x(tokens, *, sfnn2: bool, common_shard: bool):
+    """SFNN の次元の後ろの token の列から l1x と l1neg を抜き出し、(残りの token, SfnnL1xSpec) を返す。
+
+    どの位置に、どの順で書いてもよい。誤りは ValueError。"""
+    if "EK" in tokens:
+        raise ValueError("SFNN ek token was removed. Use l1decl and/or l1kingpos (e.g. ..._l1decl_l1kingpos)")
+    names = {g.token for g in SFNN_L1X_GROUPS} - {"L1PROGRESS"}
+    rest, groups, l1neg = [], {}, False
+    for token in tokens:
+        if token == "L1NEG":
+            name, value = token, 1
+        elif token in names:
+            name, value = token, 1
+        elif token.startswith("L1PROGRESS"):
+            raw = token[len("L1PROGRESS"):]
+            if not raw.isdigit() or str(int(raw)) != raw or int(raw) not in SFNN_PROGRESS_BUCKETS:
+                raise ValueError(f"SFNN l1progressN must be l1progress2/3/4/8/16/32 , got {token.lower()}")
+            name, value = "L1PROGRESS", int(raw)
+        else:
+            rest.append(token)
+            continue
+        if name in groups or (name == "L1NEG" and l1neg):
+            raise ValueError(f"duplicate SFNN {'l1progressN' if name == 'L1PROGRESS' else name.lower()} token")
+        if sfnn2:
+            raise ValueError(f"SFNNv20 does not support {token.lower()} (l1x and l1neg are for SFNN only)")
+        if name == "L1NEG":
+            l1neg = True
+            continue
+        if common_shard:
+            raise ValueError(f"SFNN {token.lower()} does not support common+shard fc_0")
+        groups[name] = value
+    if "L1PAWNFILE" in groups and "L1PAWNRANK" in groups:
+        raise ValueError("SFNN l1pawnfile and l1pawnrank cannot be used together (l1pawnrank includes l1pawnfile)")
+    return rest, SfnnL1xSpec(groups, l1neg)
