@@ -12,7 +12,9 @@ from nnue_arch_common import (
     NNUE_FEATURES,
     cyf_arch_parts,
     SfnnBucketError,
+    SfnnL1xSpec,
     parse_sfnn_buckets,
+    parse_sfnn_l1x,
     sfnn_hidden1_output_dims,
     strip_nnue_arch_prefixes,
 )
@@ -98,6 +100,25 @@ if len(arches) <= 3 :
 #     SFNN_halfka2_1024_7_64_hand16_k3k3 / hand64z_k9k9 / hand64z_k13k13z / hand64z_k21k21 / hand64z_k29k29 のように、
 #     hand bucketと複合できる。
 #     SFNN_halfka2_1024_7_64_k3k3_progress8 のようにprogress2/3/4/8/16/32とも複合できる。
+#     SFNN_halfka2_1024_7_64_progress8_l1decl のように l1decl を付けると、入玉宣言(27点法)の点数と枚数を
+#     温度計の形にした32個の入力をfc_0に足す。
+#     SFNN_halfka2_1024_7_64_progress8_l1kingpos のように l1kingpos を付けると、双方の玉の段と筋を
+#     温度計の形にした24個の入力をfc_0に足す。
+#     SFNN_halfka2_1024_7_64_k3k3_l1hand のように l1hand を付けると、双方の持ち駒の枚数を
+#     温度計の形にした76個の入力をfc_0に足す。
+#     SFNN_halfka2_1024_7_64_k3k3_l1progress8 のように l1progressN (N = 2,3,4,8,16,32) を付けると、
+#     進行度をN区間に分けて温度計の形にしたN-1個の入力をfc_0に足す。(EvalDirに progress.bin が要る)
+#     SFNN_halfka2_1024_7_64_k3k3_l1pawnfile のように l1pawnfile を付けると、筋ごとに双方の歩があるかを
+#     18個の入力にしてfc_0に足す。
+#     SFNN_halfka2_1024_7_64_k3k3_l1pawnrank のように l1pawnrank を付けると、筋ごとに双方の歩があるかと
+#     その段 (温度計の形) を144個の入力にしてfc_0に足す。(l1pawnfile と一緒には使えない)
+#     これらはいくつでも組み合わせられる。
+#     (fc_0の入力は l1decl , l1kingpos , l1hand , l1progressN , l1pawnfile , l1pawnrank の順)
+#     (入力の定義は nnue/nnue_l1x.h 、並びと定数は nnue/architectures/sfnn_l1x.h を参照)
+#     SFNN_halfka2_1024_7_64_l1neg のように l1neg を付けると、fc_0の出力の活性化に
+#     負の側のClippedReLU (clamp(-x, 0, 1)) を足し、fc_1の入力を
+#     [SqrClippedReLU , ClippedReLU , 負の側のClippedReLU] の 3 × kHidden1Dims 個にする。
+#     (fc_1は入力を32個単位で計算するので、kHidden1Dims = 7 なら計算量は変わらない)
 SFNN = False
 layer_stack_name = ""
 layer_stack_count = ""
@@ -110,6 +131,8 @@ sfnn_group_count = "1"
 sfnn_common_dims = "0"
 sfnn_shard_dims = "0"
 sfnn_common_shard = False
+# fc_0に足す入力 (_l1decl など) と _l1neg。(nnue_arch_common.py の parse_sfnn_l1x() を参照)
+sfnn_l1x = SfnnL1xSpec({}, False)
 
 def parse_sfnn_layer_stack_spec(layer_stack_spec):
     try:
@@ -156,7 +179,13 @@ if arches[0].startswith("SFNN"):
         sfnn_group_count = shard_parts[1]
         sfnn_common_shard = True
         layer_stack_start = 7
-    layer_stack_spec = "_".join(arches[layer_stack_start:]) if len(arches) > layer_stack_start else ""
+    try:
+        layer_stack_tokens, sfnn_l1x = parse_sfnn_l1x(
+            arches[layer_stack_start:], sfnn2=bool(sfnn2), common_shard=sfnn_common_shard)
+    except ValueError as error:
+        print(f"Error! : {error}.")
+        raise SystemExit(1) from None
+    layer_stack_spec = "_".join(layer_stack_tokens)
     (layer_stack_name, layer_stack_count, layer_stack_hand_buckets,
         layer_stack_hand_bucket_type,
         layer_stack_king_buckets, layer_stack_king_bucket_type,
@@ -338,7 +367,18 @@ if SFNN:
         constexpr IndexType kHidden1Dims = {layers[1]};
         constexpr bool kUseShortcut = {"true" if hidden1_uses_shortcut else "false"};
         constexpr IndexType kHidden1OutputDims = kHidden1Dims + (kUseShortcut ? 1 : 0);
-        constexpr IndexType kHidden2Dims = {layers[2]};                              
+        constexpr IndexType kHidden2Dims = {layers[2]};
+        // fc_0に足す入力 (_l1decl など) と _l1neg。bitの意味は sfnn_l1x.h を参照。
+        constexpr u32 kL1xSpec = {sfnn_l1x.cpp_spec()}u;
+        {"#define NNUE_SFNN_L1X" if sfnn_l1x.groups else ""}
+        {"#define NNUE_SFNN_L1DECL" if "L1DECL" in sfnn_l1x.groups else ""}
+        {"#define NNUE_SFNN_L1KINGPOS" if "L1KINGPOS" in sfnn_l1x.groups else ""}
+        {"#define NNUE_SFNN_L1HAND" if "L1HAND" in sfnn_l1x.groups else ""}
+        {f"#define NNUE_SFNN_L1PROGRESS_BUCKETS {sfnn_l1x.groups['L1PROGRESS']}" if "L1PROGRESS" in sfnn_l1x.groups else ""}
+        {"#define NNUE_SFNN_L1PAWNFILE" if "L1PAWNFILE" in sfnn_l1x.groups else ""}
+        {"#define NNUE_SFNN_L1PAWNRANK" if "L1PAWNRANK" in sfnn_l1x.groups else ""}
+        // 進行度 (progress.bin) を使うか。(LayerStackの progressN か _l1progressN があるとき)
+        {"#define NNUE_SFNN_USES_PROGRESS" if ("L1PROGRESS" in sfnn_l1x.groups or str(layer_stack_progress_buckets) != "1") else ""}
     """
 
 else:
@@ -398,6 +438,7 @@ if SFNN:
         if input_feature == "halfkahm2"
         and layers == ["1536", "15", "32", "9"]
         and layer_stack_name == "K3K3"
+        and not sfnn_l1x.l1neg
         else arch
     )
 
@@ -405,7 +446,7 @@ if SFNN:
         {sfnn_accumulator_propagate_macro}
 
         {"" if sfnn2 else f"using Fc0Layer = {fc_0_type};"}
-        using NetworkBase = {"Sfnn2Network<kInputDims, kHidden1Dims, kHidden2Dims, kHidden1CommonDimensions, kHidden1ShardDimensions, kHidden1GroupCount>" if sfnn2 else "SfnnNetwork<Fc0Layer, kInputDims, kHidden1Dims, kHidden2Dims, kUseShortcut>"};
+        using NetworkBase = {"Sfnn2Network<kInputDims, kHidden1Dims, kHidden2Dims, kHidden1CommonDimensions, kHidden1ShardDimensions, kHidden1GroupCount>" if sfnn2 else "SfnnNetwork<Fc0Layer, kInputDims, kHidden1Dims, kHidden2Dims, kUseShortcut, kL1xSpec>"};
 
         struct NetworkArchitecture : NetworkBase {{
             static std::string GetStructureString() {{
