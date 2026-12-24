@@ -62,7 +62,9 @@
 #include <fstream>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <vector>
+#include "tree_leaf_sampler.h"
 #endif // defined(ENABLE_SEARCH_TREE_SAMPLING)
 #include "../../mate/mate.h"
 #if defined(USE_ROOT_DFPN)
@@ -629,10 +631,26 @@ void Search::Worker::pre_start_searching() {
 }
 #endif
 
+#if defined(USE_TREE_LEAF_SAMPLER)
+// 🌈 [パッチ] 下の start_searching() が、集めた局面を bestmove の前に書き出す版だという目印 (yaneuraou-engine.cpp が使う)。
+bool search_tree_sample_writes_before_bestmove() { return true; }
+#endif
+
 void Search::Worker::start_searching() {
 
 #if defined(ENABLE_SEARCH_TREE_SAMPLING) && !STOCKFISH
-    SearchTreeSampleScope sampleScope(options, threadIdx, is_mainthread());
+    // 🌈 [パッチ] SearchTreeSampleMode=DepthLeaf なら TreeLeaf::Sampler (tree_leaf_sampler.h)、Random なら本家の収集を使う。
+    std::optional<SearchTreeSampleScope> sampleScope;
+#if defined(USE_TREE_LEAF_SAMPLER)
+    std::optional<TreeLeaf::Sampler> leafSampler;
+    if (TreeLeaf::enabled(options))
+    {
+        if (is_mainthread())
+            leafSampler.emplace(options, rootPos, limits.depth);
+    }
+    else
+#endif
+        sampleScope.emplace(options, threadIdx, is_mainthread());
 #endif // defined(ENABLE_SEARCH_TREE_SAMPLING) && !STOCKFISH
 
     accumulatorStack.reset();
@@ -1158,6 +1176,14 @@ SKIP_SEARCH:
 
 #endif
 
+#if defined(ENABLE_SEARCH_TREE_SAMPLING) && !STOCKFISH
+    // 🌈 [パッチ] 集めた局面は、bestmove を出す前に書き出す。
+#if defined(USE_TREE_LEAF_SAMPLER)
+    if (leafSampler)
+        leafSampler->finish(!search_skipped || resign_by_value ? bestThread->rootMoves[0].pv[0] : Move::none());
+#endif
+    sampleScope.reset();
+#endif
     main_manager()->updates.onBestmove(bestmove, ponder);
 }
 
@@ -2226,7 +2252,14 @@ SYSV_ABI Value Search::Worker::search(
     // Dive into quiescence search when the depth reaches zero
     // 残り探索深さが1手未満であるなら現在の局面のまま静止探索を呼び出す
     if (depth <= 0)
+    {
+#if defined(USE_TREE_LEAF_SAMPLER)
+        // 🌈 [パッチ] DepthLeaf: この局面は qsearch() の静的評価値を求めたところで候補にする。
+        if (ss->ply == TreeLeaf::leafPly)
+            TreeLeaf::qsearchKey = pos.key();
+#endif
         return qsearch<PvNode ? PV : NonPV>(pos, ss, alpha, beta);
+    }
 
     // Limit the depth if extensions made it too large
     // 拡張によって深さが大きくなりすぎた場合、深さを制限します
@@ -2835,6 +2868,13 @@ SYSV_ABI Value Search::Worker::search(
 		// どうせ毎node評価関数を呼び出すので、evalの値にそんなに価値はないのだが、mate_1ply()を
         // 実行したという証にはなるので意味がある。
     }
+
+#if defined(USE_TREE_LEAF_SAMPLER)
+    // 🌈 [パッチ] DepthLeaf: 最後の反復で root から N 手目に来た局面を候補にする。
+    //     探索が求めた静的評価値をそのまま使うので、評価関数を余分に呼ばない (探索の結果も変わらない)。
+    if (TreeLeaf::is_leaf(ss->ply, rootDepth) && !ss->inCheck && !excludedMove)
+        TreeLeaf::active->add(pos, unadjustedStaticEval, (ss - ss->ply)->currentMove);
+#endif
 
 	// -----------------------
     //   evalベースの枝刈り
@@ -4757,6 +4797,13 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
 				to_corrected_static_eval(unadjustedStaticEval, correctionValue);
 
         }
+
+#if defined(USE_TREE_LEAF_SAMPLER)
+        // 🌈 [パッチ] DepthLeaf: search() で残り深さが尽きて来た N 手目の局面を候補にする。
+        //     (qsearch() の中の駒の取り合いで N 手目に来た局面は候補にしない)
+        if (TreeLeaf::is_leaf(ss->ply, rootDepth) && pos.key() == TreeLeaf::qsearchKey)
+            TreeLeaf::active->add(pos, unadjustedStaticEval, (ss - ss->ply)->currentMove);
+#endif
 
         // Stand pat. Return immediately if static value is at least beta
         // Stand pat。静的評価値が少なくともベータ値に達している場合は直ちに返します
